@@ -8,6 +8,11 @@
 - **Config ownership or comments:** run `sudo zacman doctor` to diagnose the default `/etc/zacman` tree and organize specialist packages. The TOML updater changes affected assignments while attempting to preserve unrelated comments, formatting, and table order.
 - **`init` proposes to remove packages you already have:** this may be caused by an old or incomplete managed baseline. Run `sudo zacman init -axp`, inspect `zacman diff`, and only then reconcile. The import appends explicitly installed packages (`pacman -Qqen` and `pacman -Qqem`) to the main manifest, excludes dependency-installed packages, and performs no package transactions.
 
+## Portable configuration on another Arch machine
+
+- Copy `/etc/zacman/zacman.toml` and any files referenced by `config = ["source=>destination"]` mappings into `/etc/zacman` on the new machine, then run `sudo zacman init -y`. Zacman installs available repository packages, auto-provisions missing ecosystem manager provider packages, bootstraps AUR support when enabled, and attempts every package independently.
+- Anything that cannot be installed automatically (unknown packages, failed AUR/external builds, unavailable managers, missing service units, or missing config source files) is listed under `Manual action required:` at the end. The successful parts are kept and its managed state is saved, so after completing the manual steps rerun `sudo zacman init` to reconcile the remainder.
+
 ## Pacman and package transactions
 
 - **Partial-upgrade state:** normal `zacman init` uses `pacman -Sy` only when there are missing Pacman/AUR targets, then installs those targets. It does not upgrade the complete system. `sudo zacman update` performs the full `pacman -Syu` upgrade.

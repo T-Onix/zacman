@@ -2,7 +2,7 @@
 
 ## Zacman-managed operations
 
-- `zacman init`: reconcile packages, systemd enablement, Pacman options, and configured mirrors. For missing Pacman/AUR targets it runs `pacman -Sy` once, then installs only requested targets with `pacman -S --needed`; it never upgrades the whole system.
+- `zacman init`: reconcile packages, systemd enablement, Pacman options, and configured mirrors. For missing Pacman/AUR targets it runs `pacman -Sy` once, then installs only requested targets with `pacman -S --needed`; it never upgrades the whole system. Declared ecosystem managers whose executable is absent get their Arch provider package (`flatpak`, `uv`, `python-pip`, `npm`, `cargo`, `go`) added to the Pacman plan automatically. If a package, AUR build, external package, missing config source, or service still cannot be applied, Zacman continues with everything else, saves the successful state, prints a `Manual action required:` list, and exits non-zero so the remaining items are not silently lost.
 - `zacman init -dfc`: create only an empty default `/etc/zacman/zacman.toml`; refuses to overwrite an existing main config and does not modify `/etc/pacman.conf` or create sidecar files.
 - `zacman init --dry-run`: display the diff without modifying packages, services, Pacman configuration, mirrors, or state. Duplicate entries are reported but never repaired during a dry run.
 - `zacman init -dc`: automatically remove duplicate package names from each TOML package list, keeping the first occurrence and preserving unrelated config/comment formatting, then continue reconciliation. Without `-dc`, `init` prompts before repairing duplicates; that cleanup prompt defaults to No when you press Enter. `-y` also accepts the cleanup.
@@ -20,7 +20,9 @@
 - `zacman ctl disable UNIT [--now]`: disable now and add UNIT to `services.disable`; remove it from `services.enable`. `--now` also stops the unit immediately.
 - `zacman ctl start|stop|restart UNIT [--no-block]`: runtime-only actions that do not change the manifest's enablement policy. `--no-block` skips waiting for completion.
 - `zacman ctl status UNIT`: display `systemctl status` for a unit.
-- `zacman ctl <systemctl args...>`: pass any other systemctl command or option through unchanged, e.g. `zacman ctl status --full sshd`, `zacman ctl --user list-units`, or `zacman ctl daemon-reload`. Passthrough preserves systemctl's output and exit status and does not touch the TOML manifest.
+- `zacman ctl <systemctl args...>`: pass any other systemctl command or option through unchanged, e.g. `zacman ctl status --full sshd`, `zacman ctl --user list-units`, or `zacman ctl daemon-reload`. Managed actions that need multiple units, no unit (such as `status`), or extra systemctl options are also forwarded automatically. Passthrough preserves systemctl's output and exit status and does not touch the TOML manifest.
+- `zacman systemctl <systemctl args...>`: run native systemctl directly with any command and flags without touching the TOML policy.
+- Top-level systemctl verbs and their flags work directly, mirroring top-level Pacman flags: `zacman list-units --all`, `zacman enable --now sshd`, `zacman daemon-reload`, `zacman show sshd`, `zacman is-active sshd`, `zacman reboot`, and the rest of the systemctl command set. Systemctl global options before a verb work too, e.g. `zacman --user list-units`. `status` and `help` remain Zacman commands at top level; use `zacman ctl status UNIT`, `zacman status UNIT` for systemctl status, or `zacman systemctl status`, and `zacman ctl help UNIT` / `zacman systemctl help`.
 - `zacman completion bash|zsh|fish|powershell`: generate self-contained/native shell completion scripts.
 - `zacman doctor`: check required commands, configuration, state readability, permissions, and package-section organization. Use `zacman doctor --check` for diagnosis without repair.
 - `zacman repo status`: show whether the supported BlackArch repository is enabled.
@@ -30,11 +32,13 @@
 
 ## Native Pacman passthrough
 
-Any Pacman option not recognized as a Zacman command is sent directly to Pacman with its original arguments and terminal streams. Examples:
+Any Pacman option not recognized as a Zacman command is sent directly to Pacman with its original arguments and terminal streams. The explicit `zacman pacman <args...>` namespace works too, including after `--config`/`--no-color` globals. Examples:
 
 - `zacman -Ss neovim`
 - `zacman -Syu`
 - `sudo zacman -S neovim`
+- `zacman pacman -S --needed --asdeps PACKAGE`
+- `zacman pacman --config /etc/pacman.conf -Ss blackarch`
 - `zacman -Qi pacman`
 - `zacman -Qm`
 - `sudo zacman -Rns PACKAGE`

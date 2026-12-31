@@ -85,9 +85,6 @@ func (m Manager) Invoke(args ...string) error { return m.run(args...) }
 // Passthrough runs systemctl with the caller's exact arguments and streams,
 // without touching Zacman's manifest or lock. Systemctl owns its own lock.
 func (m Manager) Passthrough(args ...string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("no systemctl arguments supplied; run 'zacman help' for Zacman commands")
-	}
 	return m.run(args...)
 }
 

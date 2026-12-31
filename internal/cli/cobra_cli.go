@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/T-Onix/zacman/internal/config"
+	"github.com/T-Onix/zacman/internal/pacman"
+	"github.com/T-Onix/zacman/internal/services"
 	"github.com/spf13/cobra"
 )
 
@@ -32,6 +34,12 @@ func (a *App) newCobraRootWithCompletion(canonical bool) *cobra.Command {
 	}
 	root.SetOut(os.Stdout)
 	root.SetErr(os.Stderr)
+	root.RunE = func(cmd *cobra.Command, args []string) error {
+		if len(args) == 0 {
+			return cmd.Help()
+		}
+		return fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())
+	}
 	// Register Cobra's built-in help flags once. The shorthand -h is an alias
 	// for --help, not a second independent flag.
 	root.InitDefaultHelpFlag()
@@ -137,6 +145,24 @@ func (a *App) newCobraRootWithCompletion(canonical bool) *cobra.Command {
 	doctorCmd.Flags().Bool("check", false, "Only diagnose; do not reorganize package sections or adjust ownership")
 	root.AddCommand(doctorCmd)
 	root.AddCommand(a.newCtlCommand(configPath))
+	root.AddCommand(&cobra.Command{
+		Use:                "pacman [ARGS...]",
+		Short:              "Run native pacman with any command, operation, or flag",
+		DisableFlagParsing: true,
+		Args:               cobra.ArbitraryArgs,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return pacman.New().Passthrough(args...)
+		},
+	})
+	root.AddCommand(&cobra.Command{
+		Use:                "systemctl [ARGS...]",
+		Short:              "Run native systemctl with any command or flag",
+		DisableFlagParsing: true,
+		Args:               cobra.ArbitraryArgs,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return services.New().Passthrough(args...)
+		},
+	})
 	root.AddCommand(a.newRepoCommand())
 	root.AddCommand(newCompletionCommand())
 	if canonical {

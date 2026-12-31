@@ -259,9 +259,6 @@ func (c Client) Remove(packages []string) error {
 // Passthrough runs Pacman with the caller's exact args and streams, without
 // touching the manifest, ignore list, or Zacman lock. Pacman owns its own lock.
 func (c Client) Passthrough(args ...string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("no Pacman arguments supplied; run 'zacman help' for Zacman commands")
-	}
 	cmd := exec.Command(c.binary(), args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = c.Stdin, c.Stdout, c.Stderr
 	if err := execx.Run(cmd); err != nil {

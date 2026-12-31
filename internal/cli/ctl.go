@@ -214,48 +214,236 @@ func removeUnit(values []string, unit string) []string {
 	return out
 }
 
-// systemctlPassthroughArgs forwards anything under `zacman ctl` that is not a
-// managed action to systemctl. Managed actions stay with Cobra so they can keep
-// the TOML policy in sync; an unrecognized systemctl option on a managed action
-// is also forwarded rather than rejected.
+// systemctlTopLevelCommands are systemctl verbs accepted directly as Zacman
+// commands, mirroring top-level Pacman flags such as `zacman -S`. status and
+// help stay Zacman commands; use `zacman ctl status`/`zacman ctl help` or the
+// explicit `zacman systemctl ...` namespace for those.
+var systemctlTopLevelCommands = map[string]bool{
+	"list-units": true, "list-automounts": true, "list-paths": true,
+	"list-sockets": true, "list-timers": true, "is-active": true,
+	"is-failed": true, "show": true, "cat": true, "list-dependencies": true,
+	"start": true, "stop": true, "reload": true, "restart": true,
+	"try-restart": true, "enqueue-marked": true, "reload-or-restart": true,
+	"try-reload-or-restart": true, "isolate": true, "kill": true,
+	"clean": true, "freeze": true, "thaw": true, "set-property": true,
+	"bind": true, "mount-image": true, "service-log-level": true,
+	"service-log-target": true, "reset-failed": true, "whoami": true,
+	"list-unit-files": true, "enable": true, "disable": true, "reenable": true,
+	"preset": true, "preset-all": true, "is-enabled": true, "mask": true,
+	"unmask": true, "link": true, "revert": true, "add-wants": true,
+	"add-requires": true, "edit": true, "get-default": true,
+	"set-default": true, "list-machines": true, "list-jobs": true,
+	"cancel": true, "show-environment": true, "set-environment": true,
+	"unset-environment": true, "import-environment": true,
+	"daemon-reload": true, "daemon-reexec": true, "log-level": true,
+	"log-target": true, "service-watchdogs": true, "is-system-running": true,
+	"default": true, "rescue": true, "emergency": true, "halt": true,
+	"poweroff": true, "reboot": true, "kexec": true, "soft-reboot": true,
+	"exit": true, "switch-root": true, "sleep": true, "suspend": true,
+	"hibernate": true, "hybrid-sleep": true, "suspend-then-hibernate": true,
+	"force-reload": true, "condrestart": true,
+}
+
+// systemctlPassthroughArgs forwards native systemctl invocations through either
+// `zacman systemctl ...`, top-level systemctl verbs/options, or unmanaged
+// `zacman ctl` actions. Managed ctl actions stay with Cobra so TOML policy stays
+// in sync.
 func systemctlPassthroughArgs(args []string) ([]string, bool) {
-	for i := 0; i < len(args); {
+	start := 0
+	for start < len(args) {
 		switch {
-		case args[i] == "--config":
-			if i+1 >= len(args) {
+		case args[start] == "--config":
+			if start+1 >= len(args) {
 				return nil, false
 			}
-			i += 2
-		case strings.HasPrefix(args[i], "--config=") || args[i] == "--no-color":
-			i++
-		case args[i] == "ctl":
-			rest := args[i+1:]
-			if len(rest) == 0 {
-				return nil, false
-			}
-			switch rest[0] {
-			case "list", "ls", "enable", "disable", "start", "stop", "restart", "status", "help", "-h", "--help":
-				for _, arg := range rest[1:] {
-					if strings.HasPrefix(arg, "-") && !isManagedCtlFlag(arg) {
-						return rest, true
-					}
-				}
-				return nil, false
-			default:
-				return rest, true
-			}
+			start += 2
+		case strings.HasPrefix(args[start], "--config=") || args[start] == "--no-color":
+			start++
 		default:
+			goto parsed
+		}
+	}
+	return nil, false
+parsed:
+	if start >= len(args) {
+		return nil, false
+	}
+	arg := args[start]
+	if arg == "systemctl" {
+		return stripNoColor(args[start+1:]), true
+	}
+	if arg == "ctl" {
+		rest := stripNoColor(args[start+1:])
+		if len(rest) == 0 || isManagedCtlInvocation(rest) {
 			return nil, false
 		}
+		return rest, true
+	}
+	// Keep Zacman's own long help/version and bare status/help commands.
+	if arg == "--help" || arg == "--version" || arg == "help" || arg == "-h" {
+		return nil, false
+	}
+	i := start
+	for i < len(args) {
+		if args[i] == "--no-color" {
+			i++
+			continue
+		}
+		if !strings.HasPrefix(args[i], "-") || args[i] == "-" {
+			break
+		}
+		next, ok := systemctlOptionEnd(args, i)
+		if !ok {
+			return nil, false
+		}
+		i = next
+	}
+	if i >= len(args) {
+		return nil, false
+	}
+	arg = args[i]
+	if arg == "status" {
+		if i > start || statusHasSystemctlArgs(args[i+1:]) {
+			return stripNoColor(args[start:]), true
+		}
+		return nil, false
+	}
+	if systemctlTopLevelCommands[arg] && !isZacmanCommand(arg) {
+		return stripNoColor(args[start:]), true
 	}
 	return nil, false
 }
 
-func isManagedCtlFlag(arg string) bool {
-	for _, flag := range []string{"--now", "--no-block", "--help"} {
-		if arg == flag || strings.HasPrefix(arg, flag+"=") {
+var systemctlValueOptions = map[string]bool{
+	"-C": true, "--capsule": true, "-H": true, "--host": true,
+	"-M": true, "--machine": true, "-t": true, "--type": true,
+	"--state": true, "-p": true, "--property": true, "-P": true,
+	"--job-mode": true, "--check-inhibitors": true, "-s": true,
+	"--signal": true, "--kill-whom": true, "--kill-value": true,
+	"--kill-subgroup": true, "--what": true, "--message": true,
+	"--legend": true, "--preset-mode": true, "--root": true,
+	"--image": true, "--image-policy": true, "-n": true, "--lines": true,
+	"-o": true, "--output": true, "--boot-loader-menu": true,
+	"--boot-loader-entry": true, "--reboot-argument": true,
+	"--kernel-cmdline": true, "--timestamp": true, "--drop-in": true,
+	"--when": true,
+}
+
+var systemctlBoolOptions = map[string]bool{
+	"--system": true, "--user": true, "--failed": true, "-a": true,
+	"--all": true, "-l": true, "--full": true, "-r": true, "--recursive": true,
+	"--reverse": true, "--before": true, "--after": true,
+	"--with-dependencies": true, "-T": true, "--show-transaction": true,
+	"--show-types": true, "--value": true, "-i": true, "--now": true,
+	"--dry-run": true, "-q": true, "--quiet": true, "-v": true,
+	"--verbose": true, "--no-warn": true, "--wait": true, "--no-block": true,
+	"--no-wall": true, "--no-reload": true, "--no-pager": true,
+	"--no-ask-password": true, "--global": true, "--runtime": true,
+	"-f": true, "--force": true, "--firmware-setup": true,
+	"--kernel-cmdline-reuse": true, "--plain": true, "--read-only": true,
+	"--mkdir": true, "--marked": true, "--stdin": true, "--no-legend": true,
+}
+
+// systemctlOptionEnd returns the next argv index after one systemctl option.
+func systemctlOptionEnd(args []string, i int) (int, bool) {
+	arg := args[i]
+	if strings.HasPrefix(arg, "--") {
+		name := strings.SplitN(arg, "=", 2)[0]
+		if strings.Contains(arg, "=") {
+			if systemctlValueOptions[name] || systemctlBoolOptions[name] {
+				return i + 1, true
+			}
+			return 0, false
+		}
+		if systemctlBoolOptions[name] {
+			return i + 1, true
+		}
+		if systemctlValueOptions[name] {
+			if i+1 >= len(args) {
+				return 0, false
+			}
+			return i + 2, true
+		}
+		return 0, false
+	}
+	shorts := arg[1:]
+	for j := 0; j < len(shorts); j++ {
+		name := "-" + string(shorts[j])
+		if systemctlBoolOptions[name] {
+			continue
+		}
+		if systemctlValueOptions[name] {
+			if j+1 < len(shorts) {
+				return i + 1, true
+			}
+			if i+1 >= len(args) {
+				return 0, false
+			}
+			return i + 2, true
+		}
+		return 0, false
+	}
+	return i + 1, true
+}
+
+func isManagedCtlInvocation(rest []string) bool {
+	if len(rest) == 0 {
+		return false
+	}
+	switch rest[0] {
+	case "-h", "--help":
+		return true
+	case "list", "ls":
+		for _, arg := range rest[1:] {
+			if arg == "-h" || arg == "--help" {
+				return true
+			}
+			if strings.HasPrefix(arg, "-") {
+				return false
+			}
+		}
+		return len(rest) == 1
+	case "enable", "disable":
+		return managedUnitInvocation(rest[1:], map[string]bool{"--now": true})
+	case "start", "stop", "restart":
+		return managedUnitInvocation(rest[1:], map[string]bool{"--no-block": true})
+	case "status":
+		return managedUnitInvocation(rest[1:], nil)
+	default:
+		return false
+	}
+}
+
+func managedUnitInvocation(args []string, allowedFlags map[string]bool) bool {
+	units := 0
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			return true
+		}
+		if strings.HasPrefix(arg, "-") {
+			name := strings.SplitN(arg, "=", 2)[0]
+			if !allowedFlags[name] {
+				return false
+			}
+			continue
+		}
+		units++
+	}
+	return units == 1
+}
+
+func statusHasSystemctlArgs(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--config":
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(args[i], "--config=") || args[i] == "--no-color" ||
+			args[i] == "-h" || args[i] == "--help" || args[i] == "--version":
+		default:
 			return true
 		}
 	}
-	return arg == "-h"
+	return false
 }

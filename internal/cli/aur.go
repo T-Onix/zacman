@@ -276,6 +276,39 @@ func installAURPackagesMode(packages []string, fullUpgrade bool) error {
 	return runAsInvokingUser(account, account.home, helper, args...)
 }
 
+// installAURPackagesBestEffort installs each AUR target separately so one
+// broken PKGBUILD does not prevent the remaining packages from installing.
+func installAURPackagesBestEffort(packages []string) []string {
+	if len(packages) == 0 {
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		return []string{fmt.Sprintf("AUR packages (%s): run 'sudo zacman init' from your normal user session to build them", strings.Join(packages, ", "))}
+	}
+	account, err := getInvokingUser()
+	if err != nil {
+		return []string{fmt.Sprintf("AUR packages (%s): %v", strings.Join(packages, ", "), err)}
+	}
+	helper := findAURHelper()
+	if helper == "" {
+		if err := bootstrapYayMode(account, false); err != nil {
+			return []string{fmt.Sprintf("AUR packages (%s): could not bootstrap yay (%v); install an AUR helper manually and rerun", strings.Join(packages, ", "), err)}
+		}
+		helper = findAURHelper()
+		if helper == "" {
+			return []string{fmt.Sprintf("AUR packages (%s): yay bootstrap finished but no AUR helper is available in PATH", strings.Join(packages, ", "))}
+		}
+	}
+	notes := []string{}
+	for _, pkg := range packages {
+		fmt.Fprintf(os.Stdout, "%s Installing AUR package %s via %s as %s\n", paint("mint", "→"), pkg, filepath.Base(helper), account.name)
+		if err := runAsInvokingUser(account, account.home, helper, aurInstallArgs([]string{pkg}, false)...); err != nil {
+			notes = append(notes, fmt.Sprintf("aur:%s: installation failed (%v); build and install it manually", pkg, err))
+		}
+	}
+	return notes
+}
+
 func aurInstallArgs(packages []string, fullUpgrade bool) []string {
 	args := []string{"-S", "--needed"}
 	if fullUpgrade {

@@ -157,6 +157,9 @@ Review AUR PKGBUILDs before installing them. AUR packages are community-maintain
 | `zacman ctl enable\|disable UNIT [--now]` | Set boot policy and optionally start/stop the unit now |
 | `zacman ctl start\|stop\|restart UNIT [--no-block]` | Runtime-only actions; TOML policy is unchanged |
 | `zacman ctl <systemctl args...>` | Pass any other systemctl command or flags through unchanged |
+| `zacman systemctl <args...>` | Run native systemctl with any command and flags |
+| `zacman <systemctl verb> ...` | Top-level systemctl verbs such as `enable`, `start`, `list-units`, `daemon-reload` |
+| `zacman <pacman args...>` / `zacman pacman ...` | Run native Pacman with any operation and flags |
 | `zacman doctor` | Diagnose config, state, dependencies, and package organization |
 | `zacman completion SHELL` | Generate Bash, Zsh, Fish, or PowerShell completion |
 | `zacman repo enable blackarch` | Set up the supported BlackArch repository |

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/T-Onix/zacman/internal/config"
+	"github.com/T-Onix/zacman/internal/execx"
 	"github.com/T-Onix/zacman/internal/pacman"
 	"github.com/T-Onix/zacman/internal/pkgmanager"
 	"github.com/T-Onix/zacman/internal/planner"
@@ -44,23 +45,14 @@ type options struct {
 }
 
 func (a *App) Run(args []string) error {
-	// Keep Pacman's full CLI: exact argv, terminal streams, prompts, and exit status.
-	// Zacman-owned commands are handled by Cobra below.
-	if shouldPassthroughToPacman(args) {
-		if len(args) > 0 && args[0] == "pacman" {
-			args = args[1:]
-		}
-		filtered := make([]string, 0, len(args))
-		for _, arg := range args {
-			if arg != "--no-color" {
-				filtered = append(filtered, arg)
-			}
-		}
-		return pacman.New().Passthrough(filtered...)
-	}
-
+	// Keep native systemctl and Pacman CLIs: exact argv, terminal streams,
+	// prompts, and exit status. Zacman-owned commands are handled by Cobra below.
 	if systemctlArgs, ok := systemctlPassthroughArgs(args); ok {
 		return services.New().Passthrough(systemctlArgs...)
+	}
+
+	if pacmanArgs, ok := pacmanPassthroughArgs(args); ok {
+		return pacman.New().Passthrough(pacmanArgs...)
 	}
 
 	args = normalizeLegacyInitFlags(args)
@@ -150,6 +142,8 @@ func shouldPassthroughToPacman(args []string) bool {
 		case strings.HasPrefix(arg, "--config=") || arg == "--no-color":
 			i++
 			continue
+		case arg == "pacman":
+			return true
 		case isZacmanCommand(arg):
 			return false
 		case strings.HasPrefix(arg, "-"):
@@ -161,9 +155,47 @@ func shouldPassthroughToPacman(args []string) bool {
 	return false
 }
 
+// pacmanPassthroughArgs builds the native Pacman argv. An explicit `pacman`
+// token after Zacman globals is removed; otherwise Pacman's own flags such as
+// --config, --dbpath, and --root are preserved exactly.
+func pacmanPassthroughArgs(args []string) ([]string, bool) {
+	if !shouldPassthroughToPacman(args) {
+		return nil, false
+	}
+	for i := 0; i < len(args); {
+		arg := args[i]
+		switch {
+		case arg == "--config":
+			if i+1 >= len(args) {
+				return nil, false
+			}
+			i += 2
+		case strings.HasPrefix(arg, "--config=") || arg == "--no-color":
+			i++
+		case arg == "pacman":
+			return stripNoColor(args[i+1:]), true
+		case strings.HasPrefix(arg, "-"):
+			return stripNoColor(args), true
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func stripNoColor(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg != "--no-color" {
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
 func isZacmanCommand(arg string) bool {
 	switch arg {
-	case "init", "config", "diff", "status", "install", "uninstall", "update", "doctor", "ctl", "repo", "completion", "help", "--help", "--version":
+	case "init", "config", "diff", "status", "install", "uninstall", "update", "doctor", "ctl", "pacman", "systemctl", "repo", "completion", "help", "--help", "--version":
 		return true
 	default:
 		return false
@@ -543,6 +575,7 @@ func (a *App) showDiffOrStatus(path, mode string) error {
 	if err != nil {
 		return fmt.Errorf("check installed package providers: %w", err)
 	}
+	p = includeManagerProviders(p, cfg, installed)
 	sp := planServices(cfg, p.Install)
 	packageIssues := unsupportedInstalledPackages(cfg, foreign)
 	settingsChanges, err := pacman.SystemSettingsDiff(cfg.Pacman.ILoveCandy, cfg.Mirrors.Servers, cfg.Mirrors.BlackarchServers)
@@ -556,14 +589,88 @@ func (a *App) showDiffOrStatus(path, mode string) error {
 	printExternalPlan(external)
 	printSystemConfigPlan(systemPlan)
 	printCategoryWarnings(cfg)
-	for _, issue := range external.Issues {
-		fmt.Fprintf(os.Stdout, "%s %s\n", paint("yellow", "Warning:"), issue)
-	}
 	if mode == "status" {
 		fmt.Fprintf(os.Stdout, "\nConfig: %s\nState baseline: %s\n", path, yesNo(hasBaseline))
 		fmt.Fprintf(os.Stdout, "Managed Pacman packages: %d | Foreign inventory: %d | Installed packages: %d\n", len(desiredPackages), len(cfg.Packages.Foreign.Items), len(installed))
 	}
 	return nil
+}
+
+// removePlanTargets drops targets that cannot be installed automatically from a
+// plan so the remaining package transaction can still proceed.
+func removePlanTargets(plan planner.Plan, targets []string) planner.Plan {
+	if len(targets) == 0 {
+		return plan
+	}
+	gone := makeSet(targets)
+	filter := func(values []string) []string {
+		out := make([]string, 0, len(values))
+		for _, value := range values {
+			if !gone[value] {
+				out = append(out, value)
+			}
+		}
+		return out
+	}
+	plan.Install = filter(plan.Install)
+	plan.DesiredMissing = filter(plan.DesiredMissing)
+	return plan
+}
+
+// installPacmanBestEffort installs targets as a batch, then retries individually
+// if the batch fails so one unavailable or broken package does not block others.
+func installPacmanBestEffort(client pacman.Client, targets []string) ([]string, error) {
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	err := client.InstallSynced(targets)
+	if err == nil {
+		return nil, nil
+	}
+	if errors.Is(err, execx.ErrInterrupted) || strings.Contains(err.Error(), "database lock") {
+		return nil, err
+	}
+	if len(targets) == 1 {
+		return targets, nil
+	}
+	fmt.Fprintln(os.Stdout, paint("yellow", "Warning:")+" batch Pacman installation failed; retrying each package individually.")
+	failed := []string{}
+	for _, target := range targets {
+		if installErr := client.InstallSynced([]string{target}); installErr != nil {
+			if errors.Is(installErr, execx.ErrInterrupted) || strings.Contains(installErr.Error(), "database lock") {
+				return failed, installErr
+			}
+			fmt.Fprintf(os.Stderr, "%s could not install %s: %v\n", paint("yellow", "Warning:"), target, installErr)
+			failed = append(failed, target)
+		}
+	}
+	return failed, nil
+}
+
+func uniqueSorted(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func printManualSteps(notes []string) {
+	notes = uniqueSorted(notes)
+	if len(notes) == 0 {
+		return
+	}
+	fmt.Fprintln(os.Stdout, paint("yellow", "Manual action required:"))
+	for _, note := range notes {
+		fmt.Fprintf(os.Stdout, "  • %s\n", note)
+	}
 }
 
 func printPlan(p planner.Plan, sp servicePlan, hasBaseline bool, packageIssues []string, settingsChanges []string, options ...bool) {
@@ -1076,6 +1183,7 @@ func (a *App) reconcile(path string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("check installed package providers: %w", err)
 	}
+	p = includeManagerProviders(p, cfg, installed)
 	sp := planServices(cfg, p.Install)
 	packageIssues := unsupportedInstalledPackages(cfg, foreign)
 	settingsChanges, err := pacman.SystemSettingsDiff(cfg.Pacman.ILoveCandy, cfg.Mirrors.Servers, cfg.Mirrors.BlackarchServers)
@@ -1093,14 +1201,8 @@ func (a *App) reconcile(path string, args []string) error {
 		fmt.Fprintln(os.Stdout, paint("lavender", "Dry run")+": no system, package, config, locale, Pacman settings, or state changes were made.")
 		return nil
 	}
-	if len(sp.issues) > 0 {
-		return errors.New("service plan contains unsupported or unavailable units; fix these before applying")
-	}
 	if len(packageIssues) > 0 {
 		return errors.New("configuration contains installed foreign packages; remove them from managed Pacman package sections or manage them outside Zacman")
-	}
-	if len(extPlan.Issues) > 0 {
-		return errors.New("external package plan contains unresolved issues; install the required package-manager binaries and fix the reported errors before applying")
 	}
 	if len(systemPlan.issues()) > 0 {
 		return errors.New("system configuration plan contains unresolved or unsafe paths; fix the reported warnings before applying")
@@ -1108,7 +1210,7 @@ func (a *App) reconcile(path string, args []string) error {
 	if err := requireRoot("reconcile package and system configuration"); err != nil {
 		return err
 	}
-	if len(p.Install)+len(p.Remove)+len(sp.changes)+len(settingsChanges) == 0 && !extPlan.hasChanges() && !systemPlan.hasChanges() && hasBaseline {
+	if len(p.Install)+len(p.Remove)+len(sp.changes)+len(settingsChanges) == 0 && len(sp.issues) == 0 && len(extPlan.Issues) == 0 && !extPlan.hasChanges() && !systemPlan.hasChanges() && hasBaseline {
 		fmt.Fprintln(os.Stdout, paint("mint", "✓ System already matches the configuration."))
 		return nil
 	}
@@ -1154,6 +1256,7 @@ func (a *App) reconcile(path string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("recheck installed package providers: %w", err)
 	}
+	freshPlan = includeManagerProviders(freshPlan, cfg, installed)
 	freshServices := planServices(cfg, freshPlan.Install)
 	freshPackageIssues := unsupportedInstalledPackages(cfg, foreign)
 	freshSettingsChanges, err := pacman.SystemSettingsDiff(cfg.Pacman.ILoveCandy, cfg.Mirrors.Servers, cfg.Mirrors.BlackarchServers)
@@ -1168,7 +1271,7 @@ func (a *App) reconcile(path string, args []string) error {
 		printSystemConfigPlan(freshSystem)
 		return errors.New("system or configuration changed while waiting for confirmation; review the refreshed plan and rerun 'zacman init'")
 	}
-	if len(freshServices.issues) > 0 || len(freshPackageIssues) > 0 || len(freshExternal.Issues) > 0 || len(freshSystem.issues()) > 0 {
+	if len(freshPackageIssues) > 0 || len(freshSystem.issues()) > 0 {
 		return errors.New("refreshed plan contains unsupported package or system configuration state; no changes were applied")
 	}
 	p, sp, settingsChanges, extPlan, systemPlan = freshPlan, freshServices, freshSettingsChanges, freshExternal, freshSystem
@@ -1190,12 +1293,15 @@ func (a *App) reconcile(path string, args []string) error {
 			}
 		}
 	}
+	manualNotes := []string{}
 	if len(p.Install) > 0 {
-		if err := a.promoteUnavailableRepoPackagesToAUR(path, &cfg, p.Install, yes, clientForInstall); err != nil {
+		skipped, notes, err := a.preparePacmanTargets(path, &cfg, p.Install, yes, clientForInstall)
+		if err != nil {
 			return err
 		}
-		// Moving a target from packages.repo to packages.aur changes the managed
-		// Pacman plan. Rebuild all dependent plans from the just-written manifest.
+		manualNotes = append(manualNotes, notes...)
+		// Moving a target from packages.repo to packages.aur or skipping
+		// unavailable targets changes the plan. Rebuild from the manifest.
 		installedNow, queryErr := clientForInstall.InstalledPackages()
 		if queryErr != nil {
 			return queryErr
@@ -1209,66 +1315,88 @@ func (a *App) reconcile(path string, args []string) error {
 		if err != nil {
 			return fmt.Errorf("recheck package providers after AUR migration: %w", err)
 		}
+		p = includeManagerProviders(p, cfg, installedNow)
+		p = removePlanTargets(p, skipped)
 		sp = planServices(cfg, p.Install)
 		packageIssues = unsupportedInstalledPackages(cfg, foreign)
 		extPlan = planExternalPackages(cfg, p.Install)
 		systemPlan = buildSystemConfigPlan(cfg, path, hasPendingGreeterThemePackage(cfg, p.Install))
-		if len(sp.issues) > 0 || len(packageIssues) > 0 || len(extPlan.Issues) > 0 || len(systemPlan.issues()) > 0 {
+		if len(packageIssues) > 0 || len(systemPlan.issues()) > 0 {
 			return errors.New("updated package plan contains unresolved package or system configuration issues; no package transaction was started")
 		}
 	}
 	if len(p.Install) > 0 {
 		fmt.Fprintln(os.Stdout, paint("mint", "→")+" Installing requested packages only with pacman -S --needed; no system upgrade will run.")
-		if err := clientForInstall.InstallSynced(p.Install); err != nil {
-			return fmt.Errorf("package installation failed; managed baseline was not advanced; rerun 'zacman init' to reconcile partial changes: %w", err)
+		failed, err := installPacmanBestEffort(clientForInstall, p.Install)
+		if err != nil {
+			return fmt.Errorf("package installation interrupted or blocked: %w; rerun 'zacman init' to reconcile partial changes", err)
+		}
+		for _, target := range failed {
+			manualNotes = append(manualNotes, fmt.Sprintf("%s: Pacman could not install it; install it manually", target))
 		}
 	}
 	if len(p.Remove) > 0 {
 		fmt.Fprintln(os.Stdout, "Removing packages removed from the managed configuration...")
 		if err := pacman.New().Remove(p.Remove); err != nil {
-			return fmt.Errorf("package removal failed; managed baseline was not advanced; rerun 'zacman init' to reconcile partial changes: %w", err)
+			manualNotes = append(manualNotes, fmt.Sprintf("could not remove packages automatically (%v); remove them manually", err))
 		}
 	}
-	if err := applyExternalPackages(extPlan); err != nil {
-		return err
+	manualNotes = append(manualNotes, applyExternalPackages(extPlan)...)
+	for _, issue := range systemPlan.copyMissing {
+		manualNotes = append(manualNotes, fmt.Sprintf("%s: copy the missing config source into /etc/zacman and rerun", issue))
 	}
 	if err := applySystemConfig(cfg, path, systemPlan); err != nil {
-		return fmt.Errorf("package operations may have succeeded, but applying locale/config/greeter settings failed; managed baseline was not advanced: %w", err)
+		manualNotes = append(manualNotes, fmt.Sprintf("system configuration: %v", err))
 	}
 	manager := services.New()
 	policy := servicesWithGreeter(cfg)
-	for _, requested := range policy.Enable {
+	applyUnit := func(requested string, wantEnabled bool) {
 		status, err := manager.IsEnabled(requested)
 		if err != nil {
-			return fmt.Errorf("package changes may have succeeded, but checking service %s failed; state baseline was not advanced: %w", requested, err)
+			manualNotes = append(manualNotes, fmt.Sprintf("%s: could not check service state (%v)", requested, err))
+			return
 		}
-		if status != services.Enabled {
+		if wantEnabled {
+			if status == services.Enabled {
+				return
+			}
 			if status == services.Masked || status == services.Missing || status == services.Static {
-				return fmt.Errorf("cannot enable %s: unit is %s; package changes may already have succeeded and state baseline was not advanced", requested, status)
+				manualNotes = append(manualNotes, fmt.Sprintf("%s: cannot enable the unit because it is %s; enable or install it manually", requested, status))
+				return
 			}
 			if err := manager.Enable(requested); err != nil {
-				return fmt.Errorf("failed to enable %s; state baseline was not advanced: %w", requested, err)
+				manualNotes = append(manualNotes, fmt.Sprintf("%s: enabling the service failed (%v); enable it manually", requested, err))
+				return
 			}
 			fmt.Fprintf(os.Stdout, "Enabled %s\n", requested)
-		}
-	}
-	for _, requested := range policy.Disable {
-		status, err := manager.IsEnabled(requested)
-		if err != nil {
-			return fmt.Errorf("package changes may have succeeded, but checking service %s failed; state baseline was not advanced: %w", requested, err)
-		}
-		if status != services.Disabled {
+		} else {
+			if status == services.Disabled {
+				return
+			}
 			if status == services.Masked || status == services.Missing || status == services.Static {
-				return fmt.Errorf("cannot disable %s: unit is %s; package changes may already have succeeded and state baseline was not advanced", requested, status)
+				manualNotes = append(manualNotes, fmt.Sprintf("%s: cannot disable the unit because it is %s; disable it manually", requested, status))
+				return
 			}
 			if err := manager.Disable(requested); err != nil {
-				return fmt.Errorf("failed to disable %s; state baseline was not advanced: %w", requested, err)
+				manualNotes = append(manualNotes, fmt.Sprintf("%s: disabling the service failed (%v); disable it manually", requested, err))
+				return
 			}
 			fmt.Fprintf(os.Stdout, "Disabled %s\n", requested)
 		}
 	}
+	for _, requested := range policy.Enable {
+		applyUnit(requested, true)
+	}
+	for _, requested := range policy.Disable {
+		applyUnit(requested, false)
+	}
 	if err := state.Save("", state.State{Version: state.Version, ManagedPackages: config.AllPacmanPackages(cfg)}); err != nil {
 		return fmt.Errorf("operations completed but last-successful managed state could not be saved: %w", err)
+	}
+	manualNotes = uniqueSorted(manualNotes)
+	if len(manualNotes) > 0 {
+		printManualSteps(manualNotes)
+		return fmt.Errorf("Zacman applied everything possible automatically, but %d item(s) need manual attention; finish them and rerun 'sudo zacman init'", len(manualNotes))
 	}
 	fmt.Fprintln(os.Stdout, paint("mint", "✓ Zacman initialized successfully."))
 	return nil
@@ -1363,77 +1491,92 @@ func (a *App) update(path string, packages []string) error {
 	return nil
 }
 
-// promoteUnavailableRepoPackagesToAUR looks only at [packages].repo, never at
-// dedicated sections or references. It moves a candidate only after explicit approval.
-func (a *App) promoteUnavailableRepoPackagesToAUR(path string, cfg *config.Config, installTargets []string, autoApprove bool, client pacman.Client) error {
+// preparePacmanTargets checks missing Pacman targets against sync repositories
+// and offers AUR migration for packages.repo entries. Unavailable or declined
+// targets are returned as skipped names and manual notes so the rest of the
+// reconcile can still proceed.
+func (a *App) preparePacmanTargets(path string, cfg *config.Config, installTargets []string, autoApprove bool, client pacman.Client) ([]string, []string, error) {
 	if len(installTargets) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 	baseCfg, err := config.LoadBase(path)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	repoPackages, err := client.SyncRepositoryPackages()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	repoSet := makeSet(repoPackages)
 	mainRepoSet := makeSet(baseCfg.Packages.Repo)
 	candidates := []string{}
-	unmanagedMissing := []string{}
+	skipped := []string{}
+	notes := []string{}
 	for _, pkg := range config.SortedUnique(installTargets) {
 		if repoSet[pkg] {
 			continue
 		}
 		if mainRepoSet[pkg] {
 			candidates = append(candidates, pkg)
-		} else {
-			unmanagedMissing = append(unmanagedMissing, pkg)
+			continue
 		}
-	}
-	if len(unmanagedMissing) > 0 {
-		return fmt.Errorf("these Pacman targets are not present in the configured sync repositories: %s; automatic AUR migration is only offered for packages.repo entries", strings.Join(unmanagedMissing, ", "))
+		skipped = append(skipped, pkg)
+		notes = append(notes, fmt.Sprintf("%s: not present in the configured sync repositories; install it manually", pkg))
 	}
 	if len(candidates) == 0 {
-		return nil
+		return skipped, notes, nil
 	}
 	fmt.Fprintln(os.Stdout, paint("yellow", "Not found in configured sync repositories:")+" "+strings.Join(candidates, ", "))
 	if !baseCfg.Packages.AUR.Enabled {
-		return fmt.Errorf("AUR lookup skipped because [packages.aur].enabled is false; enable it to allow Zacman to check these names in the AUR: %s", strings.Join(candidates, ", "))
+		for _, pkg := range candidates {
+			skipped = append(skipped, pkg)
+			notes = append(notes, fmt.Sprintf("%s: not in sync repositories and [packages.aur].enabled is false; install it manually or enable AUR support", pkg))
+		}
+		return skipped, notes, nil
 	}
 	// Query canonical AUR package names so compatibility aliases (for example,
 	// ghgrab -> ghgrab-bin) are resolved without weakening exact-name matching.
 	lookupNames := canonicalAURPackages(candidates)
-	available, err := lookupAURPackages(lookupNames)
-	if err != nil {
-		return fmt.Errorf("could not verify missing package names against the AUR; no packages were migrated: %w", err)
-	}
-	missing := []string{}
-	for _, target := range lookupNames {
-		if !available[target] {
-			missing = append(missing, target)
+	available, lookupErr := lookupAURPackages(lookupNames)
+	if lookupErr != nil {
+		for _, pkg := range candidates {
+			skipped = append(skipped, pkg)
+			notes = append(notes, fmt.Sprintf("%s: not in sync repositories and AUR lookup failed (%v); install it manually", pkg, lookupErr))
 		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("these packages are not available in the configured sync repositories or the AUR: %s; check the package names", strings.Join(missing, ", "))
+		return skipped, notes, nil
 	}
 	approved := []string{}
 	for _, target := range lookupNames {
+		if !available[target] {
+			for _, candidate := range candidates {
+				if canonicalAURPackageName(candidate) == target {
+					skipped = append(skipped, candidate)
+				}
+			}
+			notes = append(notes, fmt.Sprintf("%s: not available in the configured sync repositories or the AUR; check the package name or install it manually", target))
+			continue
+		}
 		fmt.Fprintf(os.Stdout, "%s %s is available in the AUR. Install it and move it from packages.repo to packages.aur?\n", paint("cyan", "→"), target)
 		accept := autoApprove
 		if !accept {
 			accept, err = confirm(paint("lavender", "Install this AUR package? "))
 			if err != nil {
-				return err
+				return skipped, notes, err
 			}
 		}
 		if !accept {
-			return fmt.Errorf("AUR installation declined for %s; no package source was changed", target)
+			for _, candidate := range candidates {
+				if canonicalAURPackageName(candidate) == target {
+					skipped = append(skipped, candidate)
+				}
+			}
+			notes = append(notes, fmt.Sprintf("aur:%s: AUR installation was declined; install it manually later", target))
+			continue
 		}
 		approved = append(approved, target)
 	}
 	if len(approved) == 0 {
-		return nil
+		return skipped, notes, nil
 	}
 	approvedSet := makeSet(approved)
 	kept := make([]string, 0, len(baseCfg.Packages.Repo))
@@ -1445,17 +1588,17 @@ func (a *App) promoteUnavailableRepoPackagesToAUR(path string, cfg *config.Confi
 	baseCfg.Packages.Repo = kept
 	baseCfg.Packages.AUR.Items = canonicalAURPackages(append(baseCfg.Packages.AUR.Items, approved...))
 	if err := config.WriteAtomic(path, baseCfg); err != nil {
-		return fmt.Errorf("AUR packages were approved but the manifest could not be updated: %w", err)
+		return skipped, notes, fmt.Errorf("AUR packages were approved but the manifest could not be updated: %w", err)
 	}
 	updated, err := config.Load(path)
 	if err != nil {
-		return fmt.Errorf("manifest was updated for AUR packages but could not be reloaded: %w", err)
+		return skipped, notes, fmt.Errorf("manifest was updated for AUR packages but could not be reloaded: %w", err)
 	}
 	*cfg = updated
 	for _, pkg := range approved {
 		fmt.Fprintf(os.Stdout, "%s Moved %s from packages.repo to packages.aur.items.\n", paint("mint", "✓"), pkg)
 	}
-	return nil
+	return skipped, notes, nil
 }
 
 func unsupportedInstalledPackages(cfg config.Config, foreign []string) []string {

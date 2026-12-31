@@ -30,6 +30,7 @@ type configCopy struct {
 type systemConfigPlan struct {
 	copies          []configCopy
 	copyIssues      []string
+	copyMissing     []string
 	localeChanges   []string
 	themeChanges    []string
 	themeIssues     []string
@@ -45,7 +46,7 @@ type systemConfigPlan struct {
 }
 
 func (p systemConfigPlan) hasChanges() bool {
-	if len(p.issues()) > 0 || len(p.localeChanges) > 0 || len(p.themeChanges) > 0 || len(p.mouseChanges) > 0 {
+	if len(p.issues()) > 0 || len(p.copyMissing) > 0 || len(p.localeChanges) > 0 || len(p.themeChanges) > 0 || len(p.mouseChanges) > 0 {
 		return true
 	}
 	for _, item := range p.copies {
@@ -67,9 +68,13 @@ func (p systemConfigPlan) issues() []string {
 func buildSystemConfigPlan(cfg config.Config, configPath string, pacmanInstallPending bool) systemConfigPlan {
 	plan := systemConfigPlan{}
 	for _, mapping := range configuredMappings(cfg) {
-		item, issue := inspectMapping(configPath, mapping)
+		item, issue, missingSource := inspectMapping(configPath, mapping)
 		if issue != "" {
-			plan.copyIssues = append(plan.copyIssues, issue)
+			if missingSource {
+				plan.copyMissing = append(plan.copyMissing, issue)
+			} else {
+				plan.copyIssues = append(plan.copyIssues, issue)
+			}
 			continue
 		}
 		if item.needsCopy {
@@ -163,6 +168,7 @@ func buildSystemConfigPlan(cfg config.Config, configPath string, pacmanInstallPe
 	}
 	sort.Slice(plan.copies, func(i, j int) bool { return plan.copies[i].target < plan.copies[j].target })
 	sort.Strings(plan.copyIssues)
+	sort.Strings(plan.copyMissing)
 	sort.Strings(plan.localeChanges)
 	sort.Strings(plan.themeChanges)
 	sort.Strings(plan.mouseChanges)
@@ -184,32 +190,32 @@ func configuredMappings(cfg config.Config) []string {
 	return config.SortedUnique(values)
 }
 
-func inspectMapping(configPath, mapping string) (configCopy, string) {
+func inspectMapping(configPath, mapping string) (configCopy, string, bool) {
 	parts := strings.Split(mapping, "=>")
 	if len(parts) != 2 {
-		return configCopy{}, "invalid config mapping " + mapping
+		return configCopy{}, "invalid config mapping " + mapping, false
 	}
 	source := filepath.Join(config.ConfigDirectory(configPath), filepath.Clean(parts[0]))
 	if err := rejectSymlinkPath(source, true); err != nil {
-		return configCopy{}, fmt.Sprintf("config source %s: %v", parts[0], err)
+		return configCopy{}, fmt.Sprintf("config source %s: %v", parts[0], err), errors.Is(err, os.ErrNotExist)
 	}
 	info, err := os.Lstat(source)
 	if err != nil {
-		return configCopy{}, fmt.Sprintf("config source %s is unavailable: %v", parts[0], err)
+		return configCopy{}, fmt.Sprintf("config source %s is unavailable: %v", parts[0], err), errors.Is(err, os.ErrNotExist)
 	}
 	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return configCopy{}, fmt.Sprintf("config source %s must be a regular non-symlink file", parts[0])
+		return configCopy{}, fmt.Sprintf("config source %s must be a regular non-symlink file", parts[0]), false
 	}
 	data, err := os.ReadFile(source)
 	if err != nil {
-		return configCopy{}, fmt.Sprintf("read config source %s: %v", parts[0], err)
+		return configCopy{}, fmt.Sprintf("read config source %s: %v", parts[0], err), false
 	}
 	target, owner, err := resolveMappingTarget(parts[1])
 	if err != nil {
-		return configCopy{}, fmt.Sprintf("config destination %s: %v", parts[1], err)
+		return configCopy{}, fmt.Sprintf("config destination %s: %v", parts[1], err), false
 	}
 	if err := rejectSymlinkPath(target, false); err != nil {
-		return configCopy{}, fmt.Sprintf("config destination %s: %v", parts[1], err)
+		return configCopy{}, fmt.Sprintf("config destination %s: %v", parts[1], err), false
 	}
 	item := configCopy{source: source, target: target, display: parts[1], data: data, mode: info.Mode().Perm() & 0755, owner: owner}
 	if item.mode == 0 {
@@ -219,18 +225,18 @@ func inspectMapping(configPath, mapping string) (configCopy, string) {
 	if readErr == nil {
 		targetInfo, statErr := os.Lstat(target)
 		if statErr != nil {
-			return configCopy{}, fmt.Sprintf("inspect config destination %s: %v", parts[1], statErr)
+			return configCopy{}, fmt.Sprintf("inspect config destination %s: %v", parts[1], statErr), false
 		}
 		if !targetInfo.Mode().IsRegular() || targetInfo.Mode()&os.ModeSymlink != 0 {
-			return configCopy{}, fmt.Sprintf("config destination %s must be a regular non-symlink file", parts[1])
+			return configCopy{}, fmt.Sprintf("config destination %s must be a regular non-symlink file", parts[1]), false
 		}
 		item.needsCopy = !bytes.Equal(old, data)
 	} else if errors.Is(readErr, os.ErrNotExist) {
 		item.needsCopy = true
 	} else {
-		return configCopy{}, fmt.Sprintf("read config destination %s: %v", parts[1], readErr)
+		return configCopy{}, fmt.Sprintf("read config destination %s: %v", parts[1], readErr), false
 	}
-	return item, ""
+	return item, "", false
 }
 
 func resolveMappingTarget(raw string) (string, *osuser.User, error) {
@@ -301,6 +307,9 @@ func printSystemConfigPlan(plan systemConfigPlan) {
 		for _, item := range plan.copies {
 			fmt.Fprintf(os.Stdout, "  %s %s -> %s\n", paint("mint", "+"), item.source, item.display)
 		}
+	}
+	for _, issue := range plan.copyMissing {
+		fmt.Fprintf(os.Stdout, "%s %s (copy the missing file next to the config and rerun)\n", paint("yellow", "Warning:"), issue)
 	}
 	for _, issue := range plan.issues() {
 		fmt.Fprintf(os.Stdout, "%s %s\n", paint("yellow", "Warning:"), issue)

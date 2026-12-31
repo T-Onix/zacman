@@ -10,6 +10,7 @@ import (
 	"github.com/T-Onix/zacman/internal/config"
 	"github.com/T-Onix/zacman/internal/pacman"
 	"github.com/T-Onix/zacman/internal/pkgmanager"
+	"github.com/T-Onix/zacman/internal/planner"
 	"github.com/T-Onix/zacman/internal/transaction"
 )
 
@@ -37,6 +38,54 @@ type managerRequest struct {
 	pkgs   []string
 	scope  string
 	remote string
+}
+
+// managerProviderPackages returns the Arch packages that provide each external
+// ecosystem manager. They are installed through Pacman when a copied manifest
+// declares ecosystem packages on a machine that does not have the tool yet.
+func managerProviderPackages(kind pkgmanager.Kind) []string {
+	switch kind {
+	case pkgmanager.Flatpak:
+		return []string{"flatpak"}
+	case pkgmanager.UV:
+		return []string{"uv"}
+	case pkgmanager.Pip3:
+		return []string{"python-pip"}
+	case pkgmanager.NPM:
+		return []string{"npm"}
+	case pkgmanager.Cargo:
+		return []string{"cargo"}
+	case pkgmanager.Go:
+		return []string{"go"}
+	default:
+		return nil
+	}
+}
+
+// includeManagerProviders adds Arch provider packages to a Pacman install plan
+// so a fresh machine can install the package managers required by the manifest.
+func includeManagerProviders(plan planner.Plan, cfg config.Config, installed []string) planner.Plan {
+	installedSet := makeSet(installed)
+	pending := makeSet(plan.Install)
+	added := []string{}
+	for _, request := range managerRequests(cfg) {
+		if len(request.pkgs) == 0 || pkgmanager.Available(request.kind) {
+			continue
+		}
+		for _, provider := range managerProviderPackages(request.kind) {
+			if installedSet[provider] || pending[provider] {
+				continue
+			}
+			pending[provider] = true
+			added = append(added, provider)
+		}
+	}
+	if len(added) == 0 {
+		return plan
+	}
+	plan.Install = config.SortedUnique(append(plan.Install, added...))
+	plan.DesiredMissing = config.SortedUnique(append(plan.DesiredMissing, added...))
+	return plan
 }
 
 func managerRequests(cfg config.Config) []managerRequest {
@@ -84,7 +133,11 @@ func planExternalPackages(cfg config.Config, pacmanInstall ...[]string) external
 				}
 				continue
 			}
-			plan.Issues = append(plan.Issues, fmt.Sprintf("%s declares packages but the %s executable is not installed; add its Arch provider package to packages.repo first", request.label, request.kind))
+			providers := strings.Join(managerProviderPackages(request.kind), ", ")
+			if providers == "" {
+				providers = string(request.kind)
+			}
+			plan.Issues = append(plan.Issues, fmt.Sprintf("%s declares packages but the %s executable is not available; install provider package(s) %s manually", request.label, request.kind, providers))
 			continue
 		}
 		installed, err := pkgmanager.Installed(request.kind, request.scope, request.remote)
@@ -149,22 +202,28 @@ func printExternalPlan(plan externalPlan) {
 	}
 }
 
-func applyExternalPackages(plan externalPlan) error {
-	if len(plan.Issues) > 0 {
-		return fmt.Errorf("external package plan has unresolved issues; install missing package-manager tools or fix the reported errors")
-	}
+// applyExternalPackages installs every package it can and returns manual-step
+// notes for anything that failed, so one broken package never blocks the rest.
+func applyExternalPackages(plan externalPlan) []string {
+	notes := append([]string(nil), plan.Issues...)
+	unavailableManagers := map[pkgmanager.Kind]bool{}
 	for _, item := range plan.Install {
+		if !pkgmanager.Available(item.Manager) {
+			if !unavailableManagers[item.Manager] {
+				unavailableManagers[item.Manager] = true
+				notes = append(notes, fmt.Sprintf("%s: install failed because the %s executable is not available; install its provider package (%s) manually", item.Manager, item.Manager, strings.Join(managerProviderPackages(item.Manager), ", ")))
+			}
+			continue
+		}
 		fmt.Fprintf(os.Stdout, "%s Installing %s via %s\n", paint("mint", "→"), item.Package, item.Manager)
 		if err := pkgmanager.Install(item.Manager, item.Package, item.Remote, item.Scope); err != nil {
-			return fmt.Errorf("external package installation failed after earlier operations may have succeeded; rerun 'zacman diff' and 'zacman init': %w", err)
+			notes = append(notes, fmt.Sprintf("%s:%s: installation failed (%v); install it manually", item.Manager, item.Package, err))
 		}
 	}
 	if len(plan.AURInstall) > 0 {
-		if err := installAURPackagesSynced(plan.AURInstall); err != nil {
-			return fmt.Errorf("AUR package installation failed after earlier operations may have succeeded; review 'zacman diff' and rerun 'sudo zacman init': %w", err)
-		}
+		notes = append(notes, installAURPackagesBestEffort(plan.AURInstall)...)
 	}
-	return nil
+	return notes
 }
 
 func printCategoryWarnings(cfg config.Config) {

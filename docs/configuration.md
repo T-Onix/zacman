@@ -126,7 +126,7 @@ config = []
 
 `locale.system_language` should be a UTF-8 locale such as `en_US.UTF-8`. Zacman enables the corresponding entry in `/etc/locale.gen`, runs `locale-gen`, then applies the `LANG` setting through `localectl`. Keyboard fields map to `localectl set-x11-keymap`. On systems without functional systemd-localed/localectl, these changes fail with an actionable error rather than being reported successful.
 
-External ecosystem packages are installed through their native package managers, never through a shell:
+When a package section declares entries but its manager executable is not installed, `zacman init` adds the matching Arch provider package (`flatpak`, `uv`, `python-pip`, `npm`, `cargo`, or `go`) to the Pacman transaction. If that provider cannot be installed or the native manager still fails for an item, the other packages are still attempted and Zacman prints the remaining manual steps. External ecosystem packages are installed through their native package managers, never through a shell:
 
 - `[flatpak].pkgs` / `[flatpak].user_pkgs`: Flatpak application IDs from the configured `remote`.
 - `[python.uv].pkgs`: `uv tool install`; preferred for CLI tools.
